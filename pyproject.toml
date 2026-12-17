@@ -1,0 +1,24 @@
+[tool.ruff]
+# The code uses Python 3.12 f-string syntax and CI runs 3.12.
+target-version = "py312"
+# Ruff already skips .venv, __pycache__ and anything in .gitignore.
+
+[tool.ruff.lint]
+# Phase 1 (bug-catching rules only): pyflakes, syntax errors, E7xx statement checks.
+select = ["F", "E9", "E7"]
+
+# Known violations that exist today. Remove an entry once its backlog is fixed, so the
+# rule becomes enforced for the whole codebase.
+ignore = [
+    "F401",  # unused imports
+    "F811",  # redefinition of unused name
+    "F541",  # f-string without placeholders
+    "E722",  # bare except
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Two dead local variables; remove them during the vessel_visit.py split (needs live test runs to verify).
+"pages/vessel_visit.py" = ["F841"]
+
+# Phase 2 candidates: "I" (import order), "BLE"/"B" (broad except, bugbear), "S" (security), "PT" (pytest style).
+# Phase 3: `ruff format`, done in its own commit.

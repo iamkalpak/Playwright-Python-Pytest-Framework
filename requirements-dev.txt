@@ -1,0 +1,5 @@
+-r requirements.txt
+
+# Developer tooling (not needed to run the tests; CI test jobs install requirements.txt only)
+ruff==0.17.6
+pre-commit==4.7.0

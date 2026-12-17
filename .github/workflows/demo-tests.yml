@@ -1,0 +1,369 @@
+name: Demo Tests
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    # 08:07 IST (UTC+5:30) = 02:37 UTC, Mon-Fri
+    - cron: '37 2 * * 1-5'
+  workflow_dispatch:
+
+concurrency:
+  group: demo-tests-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+  pull-requests: write
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Ruff (version pinned in requirements-dev.txt)
+        run: pip install "$(grep -E '^ruff==' requirements-dev.txt)"
+      - name: Ruff lint
+        run: ruff check . --output-format=github
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      TEST_ENV: test
+      HEADLESS: 'true'
+      BROWSER: chromium
+      VIEWPORT_WIDTH: '1920'
+      VIEWPORT_HEIGHT: '1080'
+      # Public demo-app logins used by test/test_000_Framework_Demo (see .env.example)
+      DEMO_BNB_ADMIN_USER: ${{ secrets.DEMO_BNB_ADMIN_USER }}
+      DEMO_BNB_ADMIN_PASS: ${{ secrets.DEMO_BNB_ADMIN_PASS }}
+      DEMO_BOOKER_API_USER: ${{ secrets.DEMO_BOOKER_API_USER }}
+      DEMO_BOOKER_API_PASS: ${{ secrets.DEMO_BOOKER_API_PASS }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      - name: Install Playwright browsers
+        run: python -m playwright install --with-deps chromium
+
+      # The demo fails some tests ON PURPOSE (soft fail, hard fail, both-windows failure),
+      # so pytest exit code 1 ("some tests failed") is expected and does not fail the job.
+      # Any other non-zero code (collection/usage/internal error, no tests run) still does.
+      # No --reruns: rerunning deliberate failures would only triple their run time.
+      - name: Run Demo tests
+        id: run_tests
+        continue-on-error: true
+        run: |
+          set +e
+          pytest -q -s test/test_000_Framework_Demo -m demo --env=test -n 2 --dist=loadgroup \
+            --alluredir=reports/allure-results
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          echo "pytest exit code: $code (0 = all passed, 1 = some tests failed as expected)"
+          [ "$code" -le 1 ]
+
+      - name: Build test summary from Allure result files
+        if: always()
+        run: |
+          python - <<'PY'
+          import collections
+          import json
+          import os
+          from pathlib import Path
+
+          folder = Path('reports/allure-results')
+          counts = collections.Counter()
+          # One result file per attempt; this summary counts attempts, including reruns.
+          for path in folder.glob('*-result.json'):
+              try:
+                  data = json.loads(path.read_text(encoding='utf-8'))
+                  counts[data.get('status', 'unknown')] += 1
+              except (OSError, ValueError):
+                  counts['unknown'] += 1
+          total = sum(counts.values())
+          rows = ['### Allure test attempts', '',
+                  '| Total | Passed | Failed | Broken | Skipped | Unknown |',
+                  '|---|---|---|---|---|---|',
+                  f"| {total} | {counts['passed']} | {counts['failed']} | {counts['broken']} | {counts['skipped']} | {counts['unknown']} |",
+                  '', 'Counts include retry attempts; Allure report may group retries.']
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as output:
+              output.write('\n'.join(rows) + '\n')
+          PY
+
+      - name: Comment test results on the pull request
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@v7
+        env:
+          TEST_OUTCOME: ${{ steps.run_tests.outcome }}
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const marker = '<!-- demo-test-results -->';
+            const folder = 'reports/allure-results';
+            const counts = {passed: 0, failed: 0, broken: 0, skipped: 0};
+            if (fs.existsSync(folder)) {
+              for (const f of fs.readdirSync(folder).filter(x => x.endsWith('-result.json'))) {
+                try {
+                  const status = JSON.parse(fs.readFileSync(path.join(folder, f), 'utf8')).status;
+                  if (Object.prototype.hasOwnProperty.call(counts, status)) counts[status]++;
+                } catch (e) { core.warning(`Could not parse ${f}: ${e.message}`); }
+              }
+            }
+            const total = Object.values(counts).reduce((a, b) => a + b, 0);
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const pagesUrl = `https://${context.repo.owner}.github.io/${context.repo.repo}/`;
+            const icon = process.env.TEST_OUTCOME === 'success' ? '✅' : '❌';
+            const body = [marker, `### ${icon} Demo Tests`,
+              '| Total attempts | Passed | Failed | Broken | Skipped |',
+              '|---|---|---|---|---|',
+              `| ${total} | ${counts.passed} | ${counts.failed} | ${counts.broken} | ${counts.skipped} |`,
+              '', 'Includes rerun attempts.',
+              `[Workflow run](${runUrl}) · [Allure report](${pagesUrl})`].join('\n');
+            const {data: comments} = await github.rest.issues.listComments({
+              ...context.repo, issue_number: context.issue.number, per_page: 100
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) await github.rest.issues.updateComment({...context.repo, comment_id: existing.id, body});
+            else await github.rest.issues.createComment({...context.repo, issue_number: context.issue.number, body});
+
+      - name: Upload Allure results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: allure-results
+          path: reports/allure-results
+          retention-days: 3
+          if-no-files-found: warn
+
+      - name: Remove saved login sessions before upload
+        if: always()
+        run: rm -rf artifacts/state/auth
+
+      - name: Upload test artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-artifacts
+          path: |
+            artifacts/
+            reports/screenshots/
+            reports/videos/
+            reports/traces/
+          retention-days: 3
+          if-no-files-found: ignore
+
+      - name: Fail job if tests failed
+        if: steps.run_tests.outcome != 'success'
+        run: exit 1
+
+  report:
+    needs: test
+    if: always() && needs.test.result != 'cancelled' && needs.test.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    outputs:
+      publish: ${{ steps.decide.outputs.publish }}
+    env:
+      HISTORY_BRANCH: allure-history-demo  # own branch, so the demo trend isn't mixed with the old POTL history
+    steps:
+      - name: Decide what this run does
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          # Every CI run publishes and saves history, except PRs from forks (read-only token)
+          if [ "$IS_FORK_PR" = "true" ]; then
+            publish=false
+          else
+            publish=true
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "save_history=$publish" >> "$GITHUB_OUTPUT"
+          echo "$EVENT on ${{ github.ref }} -> publish=$publish, save_history=$publish"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Download Allure results
+        uses: actions/download-artifact@v4
+        with:
+          name: allure-results
+          path: reports/allure-results
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Allure 3
+        run: |
+          npm install -g allure@3
+          allure --version
+
+      - name: Fetch previous Allure 3 history
+        run: |
+          mkdir -p reports/allure-history
+          if git ls-remote --exit-code --heads origin "$HISTORY_BRANCH" >/dev/null 2>&1; then
+            git fetch origin "+$HISTORY_BRANCH:refs/remotes/origin/$HISTORY_BRANCH"
+            git show "origin/$HISTORY_BRANCH:history.jsonl" > reports/allure-history/history.jsonl 2>/dev/null || true
+          fi
+          if [ -s reports/allure-history/history.jsonl ]; then
+            echo "Restored $(wc -l < reports/allure-history/history.jsonl) history entries from $HISTORY_BRANCH."
+            cp reports/allure-history/history.jsonl /tmp/history-base.jsonl
+          else
+            rm -f reports/allure-history/history.jsonl
+            : > /tmp/history-base.jsonl
+            echo "No existing history; starting a new trend."
+          fi
+
+      - name: Configure Allure 3
+        env:
+          SAVE_HISTORY: ${{ steps.decide.outputs.save_history }}
+        run: |
+          cat > allurerc.yaml <<'EOF'
+          name: Demo Tests
+          output: ./reports/allure-report
+          historyPath: ./reports/allure-history/history.jsonl
+          appendHistory: true
+          historyLimit: 100
+          plugins:
+            awesome:
+              options:
+                reportName: Demo Tests
+                reportLanguage: en
+                singleFile: false
+          EOF
+          # Fork PRs still show the trend but don't add to it
+          if [ "$SAVE_HISTORY" != 'true' ]; then
+            sed -i 's/appendHistory: true/appendHistory: false/' allurerc.yaml
+          fi
+
+      - name: Generate Allure 3 HTML report
+        run: |
+          allure generate reports/allure-results -o reports/allure-report
+          test -f reports/allure-report/index.html
+
+      - name: Save updated Allure 3 history
+        if: steps.decide.outputs.save_history == 'true'
+        run: |
+          if [ ! -s reports/allure-history/history.jsonl ]; then
+            echo 'History file not generated; refusing to overwrite previous history.'
+            exit 1
+          fi
+
+          # Entries added by this run = lines not in the history we started from
+          grep -Fxv -f /tmp/history-base.jsonl reports/allure-history/history.jsonl > /tmp/history-new.jsonl || true
+          if [ ! -s /tmp/history-new.jsonl ]; then
+            echo 'No new history entries to save.'
+            exit 0
+          fi
+
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          # All runs share this branch, so retry if another run pushed first
+          pushed=false
+          for attempt in 1 2 3 4 5; do
+            rm -rf /tmp/allure-history-branch
+            git worktree prune
+            if git ls-remote --exit-code --heads origin "$HISTORY_BRANCH" >/dev/null 2>&1; then
+              git fetch origin "+$HISTORY_BRANCH:refs/remotes/origin/$HISTORY_BRANCH"
+              git worktree add -f -B history-publish /tmp/allure-history-branch "origin/$HISTORY_BRANCH"
+            else
+              git worktree add --detach /tmp/allure-history-branch
+              git -C /tmp/allure-history-branch checkout --orphan "history-publish-$attempt"
+              git -C /tmp/allure-history-branch rm -rf . >/dev/null 2>&1 || true
+            fi
+
+            H=/tmp/allure-history-branch/history.jsonl
+            touch "$H"
+            # Append only entries the remote doesn't already have, then keep the last 100 (= historyLimit)
+            grep -Fxv -f "$H" /tmp/history-new.jsonl >> "$H" || true
+            tail -n 100 "$H" > "$H.tmp" && mv "$H.tmp" "$H"
+
+            git -C /tmp/allure-history-branch add history.jsonl
+            git -C /tmp/allure-history-branch commit -q \
+              -m "Update Allure 3 history: ${{ github.event_name }} on ${{ github.ref_name }}, run ${{ github.run_id }}" || true
+            if git -C /tmp/allure-history-branch push origin "HEAD:refs/heads/$HISTORY_BRANCH"; then
+              pushed=true
+            fi
+            git worktree remove --force /tmp/allure-history-branch
+            [ "$pushed" = true ] && break
+            echo "Push rejected (another run updated history first), retrying ($attempt/5)..."
+            sleep $((attempt * 5))
+          done
+          [ "$pushed" = true ] || { echo 'Could not save history after 5 attempts.'; exit 1; }
+
+      - name: Zip Allure HTML report
+        run: |
+          cd reports
+          zip -qr ../allure-report.zip allure-report
+
+      - name: Upload Allure HTML report
+        uses: actions/upload-artifact@v4
+        with:
+          name: allure-html-report
+          path: allure-report.zip
+          retention-days: 3
+
+      - name: Configure GitHub Pages
+        if: steps.decide.outputs.publish == 'true'
+        uses: actions/configure-pages@v5
+
+      - name: Upload Allure report as Pages artifact
+        if: steps.decide.outputs.publish == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: reports/allure-report
+
+  deploy:
+    needs: report
+    if: ${{ !cancelled() && needs.report.result == 'success' && needs.report.outputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: github-pages-deploy      # deploys run one at a time
+      cancel-in-progress: false
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
